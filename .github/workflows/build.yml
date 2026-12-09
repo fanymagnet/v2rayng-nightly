@@ -93,35 +93,17 @@ jobs:
         checkout_commit AndroidLibXrayLite "$LIBXRAY_SHA"
         checkout_commit hev-socks5-tunnel "$HEVTUN_SHA"
 
-    - name: Read toolchain versions
-      id: toolchain
+    # The runner image has the Android SDK with licenses accepted; Gradle fetches missing packages.
+    - name: Set up Android NDK
       run: |
-        upstream=.github/workflows/build.yml
-        cmdline_tools=$(grep -m1 -oP "cmdline-tools-version: '\K[0-9]+" $upstream)
-        sdk_packages=$(grep -m1 -oP "packages: '\K[^']+" $upstream)
-        ndk=$(grep -m1 -oP "NDK_VERSION: '\K[0-9.]+" $upstream)
-        java=$(grep -m1 -oP "java-version: '\K[0-9]+" $upstream)
+        version=$(yq -e .jobs.build.env.NDK_VERSION .github/workflows/build.yml)
+        "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;$version"
 
-        tee -a "$GITHUB_OUTPUT" <<EOF
-        cmdline_tools=$cmdline_tools
-        sdk_packages=$sdk_packages
-        ndk=$ndk
-        java=$java
+        tee -a "$GITHUB_ENV" <<EOF
+        NDK_VERSION=$version
+        NDK_HOME=$ANDROID_HOME/ndk/$version
+        ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$version
         EOF
-
-    - name: Set up Android SDK
-      uses: android-actions/setup-android@v4
-      with:
-        log-accepted-android-sdk-licenses: false
-        cmdline-tools-version: ${{ steps.toolchain.outputs.cmdline_tools }}
-        packages: ${{ steps.toolchain.outputs.sdk_packages }} ndk;${{ steps.toolchain.outputs.ndk }}
-
-    - name: Point build at Android NDK
-      env:
-        NDK_VERSION: ${{ steps.toolchain.outputs.ndk }}
-      run: |
-        echo "NDK_HOME=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
-        echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
 
     - name: Set up Go
       uses: actions/setup-go@v6
@@ -138,11 +120,18 @@ jobs:
         key: &go-cache-key go-${{ runner.os }}-${{ github.run_id }}
         restore-keys: go-${{ runner.os }}-
 
+    - name: Read Java version
+      id: java
+      run: |
+        version=$(yq -e '.jobs.build.steps[]
+          | select(.uses == "actions/setup-java@*").with.java-version' .github/workflows/build.yml)
+        echo "version=$version" >> "$GITHUB_OUTPUT"
+
     - name: Set up Java
       uses: actions/setup-java@v6.0.1
       with:
         distribution: temurin
-        java-version: ${{ steps.toolchain.outputs.java }}
+        java-version: ${{ steps.java.outputs.version }}
 
     - name: Set up Gradle
       uses: gradle/actions/setup-gradle@v6
@@ -152,7 +141,7 @@ jobs:
       id: hevtun
       run: |
         script_hash=$(sha256sum compile-hevtun.sh | cut -c1-16)
-        echo "cache_key=hevtun-$HEVTUN_SHA-ndk${NDK_HOME##*/}-${ABIS// /-}-$script_hash" >> "$GITHUB_OUTPUT"
+        echo "cache_key=hevtun-$HEVTUN_SHA-ndk$NDK_VERSION-${ABIS// /-}-$script_hash" >> "$GITHUB_OUTPUT"
 
     - name: Restore hev-socks5-tunnel cache
       id: hevtun_cache
@@ -219,7 +208,6 @@ jobs:
     - name: Build APK
       working-directory: V2rayNG
       env:
-        NDK_VERSION: ${{ steps.toolchain.outputs.ndk }}
         KEYSTORE_BASE64: ${{ secrets.APP_KEYSTORE_BASE64 }}
         KEYSTORE_PASSWORD: ${{ secrets.APP_KEYSTORE_PASSWORD }}
         KEY_ALIAS: ${{ secrets.APP_KEYSTORE_ALIAS }}
@@ -239,8 +227,6 @@ jobs:
           -Pandroid.injected.signing.key.password="$KEY_PASSWORD"
 
     - name: Write release notes
-      env:
-        NDK_VERSION: ${{ steps.toolchain.outputs.ndk }}
       run: |
         commit_link() { echo "[\`${2::7}\`](https://github.com/$1/commit/$2)"; }
         xray_version=$(go -C AndroidLibXrayLite list -m -f '{{.Version}}' github.com/xtls/xray-core)

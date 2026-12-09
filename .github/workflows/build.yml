@@ -99,7 +99,7 @@ jobs:
         upstream=.github/workflows/build.yml
         cmdline_tools=$(grep -m1 -oP "cmdline-tools-version: '\K[0-9]+" $upstream)
         sdk_packages=$(grep -m1 -oP "packages: '\K[^']+" $upstream)
-        ndk=$(grep -m1 -oP 'ndk;\K[0-9.]+' $upstream)
+        ndk=$(grep -m1 -oP "NDK_VERSION: '\K[0-9.]+" $upstream)
         java=$(grep -m1 -oP "java-version: '\K[0-9]+" $upstream)
 
         tee -a "$GITHUB_OUTPUT" <<EOF
@@ -122,7 +122,6 @@ jobs:
       run: |
         echo "NDK_HOME=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
         echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
-        sed -i "/^android {/a\    ndkVersion = \"$NDK_VERSION\"" V2rayNG/app/build.gradle.kts
 
     - name: Set up Go
       uses: actions/setup-go@v6
@@ -220,6 +219,7 @@ jobs:
     - name: Build APK
       working-directory: V2rayNG
       env:
+        NDK_VERSION: ${{ steps.toolchain.outputs.ndk }}
         KEYSTORE_BASE64: ${{ secrets.APP_KEYSTORE_BASE64 }}
         KEYSTORE_PASSWORD: ${{ secrets.APP_KEYSTORE_PASSWORD }}
         KEY_ALIAS: ${{ secrets.APP_KEYSTORE_ALIAS }}
@@ -232,6 +232,7 @@ jobs:
           --build-cache \
           --exclude-task :app:lintVitalPlaystoreRelease \
           -PABI_FILTERS="${ABIS// /;}" \
+          -PNDK_VERSION="$NDK_VERSION" \
           -Pandroid.injected.signing.store.file="$keystore" \
           -Pandroid.injected.signing.store.password="$KEYSTORE_PASSWORD" \
           -Pandroid.injected.signing.key.alias="$KEY_ALIAS" \

@@ -15,6 +15,7 @@ permissions:
 
 env:
   ABIS: armeabi-v7a arm64-v8a
+  PATCH: patches/AndroidLibXrayLite.patch
 
 jobs:
   resolve:
@@ -30,6 +31,8 @@ jobs:
     steps:
     - name: Resolve latest commits
       id: resolve
+      env:
+        GH_TOKEN: ${{ github.token }}
       run: |
         latest_commit() { git ls-remote "https://github.com/$1" HEAD | cut -f1; }
 
@@ -37,13 +40,16 @@ jobs:
         libxray_sha=$(latest_commit 2dust/AndroidLibXrayLite)
         hevtun_sha=$(latest_commit heiher/hev-socks5-tunnel)
         xray_sha=$(latest_commit XTLS/Xray-core)
+        # The last commit that changed the patch: empty, not a 404, once the patch is gone.
+        patch_sha=$(gh api "repos/$GITHUB_REPOSITORY/commits?path=$PATCH&sha=$GITHUB_SHA&per_page=1" \
+          --jq '.[0].sha // empty')
 
         tee -a "$GITHUB_OUTPUT" <<EOF
         v2rayng_sha=$v2rayng_sha
         libxray_sha=$libxray_sha
         hevtun_sha=$hevtun_sha
         xray_sha=$xray_sha
-        fingerprint=v2rayNG@$v2rayng_sha AndroidLibXrayLite@$libxray_sha hev-socks5-tunnel@$hevtun_sha Xray-core@$xray_sha
+        fingerprint=v2rayNG@$v2rayng_sha AndroidLibXrayLite@$libxray_sha hev-socks5-tunnel@$hevtun_sha Xray-core@$xray_sha $PATCH@$patch_sha
         EOF
 
     - name: Compare with latest release
@@ -92,6 +98,12 @@ jobs:
 
         checkout_commit AndroidLibXrayLite "$LIBXRAY_SHA"
         checkout_commit hev-socks5-tunnel "$HEVTUN_SHA"
+
+    - name: Check out patches
+      uses: actions/checkout@v7
+      with:
+        path: nightly
+        sparse-checkout: patches
 
     # The runner image has the Android SDK with licenses accepted; Gradle fetches missing packages.
     - name: Set up Android NDK
@@ -164,8 +176,8 @@ jobs:
         path: *hevtun-cache-path
         key: *hevtun-cache-key
 
-    # AndroidLibXrayLite lags behind breaking Xray-core changes: until it catches up,
-    # it is built with the Xray-core from its go.mod rather than not built at all.
+    # AndroidLibXrayLite lags behind breaking Xray-core changes: until it catches up, it is
+    # patched for the latest Xray-core, or else built with the Xray-core from its go.mod.
     - name: Pick Xray-core version
       id: xray
       working-directory: AndroidLibXrayLite
@@ -174,19 +186,23 @@ jobs:
       run: |
         # golang.org/x/mobile/asset needs cgo: the check builds with the NDK compiler.
         cc=$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android24-clang
-        if go get "github.com/xtls/xray-core@$XRAY_SHA" && go mod tidy \
-          && CC=$cc CGO_ENABLED=1 GOOS=android GOARCH=arm64 go build ./; then
-          echo "sha=$XRAY_SHA" >> "$GITHUB_OUTPUT"
-          exit
-        fi
+        # Unpatched first: the patch breaks the build with an Xray-core the library supports.
+        for source in latest patched; do
+          if { [ $source = latest ] || git apply "$GITHUB_WORKSPACE/nightly/$PATCH"; } \
+            && go get "github.com/xtls/xray-core@$XRAY_SHA" && go mod tidy \
+            && CC=$cc CGO_ENABLED=1 GOOS=android GOARCH=arm64 go build ./; then
+            printf 'sha=%s\nsource=%s\n' "$XRAY_SHA" "$source" >> "$GITHUB_OUTPUT"
+            exit
+          fi
+          git checkout .
+        done
 
-        git checkout go.mod go.sum
         version=$(go list -m -f '{{.Version}}' github.com/xtls/xray-core)
         [[ $version =~ [0-9]{14}-([0-9a-f]{12})$ ]] && ref=${BASH_REMATCH[1]} || ref=$version
         sha=$(gh api "repos/XTLS/Xray-core/commits/$ref" --jq .sha)
-        echo "sha=$sha" >> "$GITHUB_OUTPUT"
-        echo "::warning::AndroidLibXrayLite does not build with Xray-core ${XRAY_SHA::7}," \
-          "using $version from its go.mod"
+        printf 'sha=%s\nsource=go.mod\n' "$sha" >> "$GITHUB_OUTPUT"
+        echo "::warning::AndroidLibXrayLite does not build with Xray-core ${XRAY_SHA::7}" \
+          "even patched, using $version from its go.mod"
 
     - name: Stamp commits into core version
       working-directory: AndroidLibXrayLite
@@ -255,12 +271,17 @@ jobs:
     - name: Write release notes
       env:
         BUILT_XRAY_SHA: ${{ steps.xray.outputs.sha }}
+        XRAY_SOURCE: ${{ steps.xray.outputs.source }}
       run: |
         commit_link() { echo "[\`${2::7}\`](https://github.com/$1/commit/$2)"; }
         xray_version=$(go -C AndroidLibXrayLite list -m -f '{{.Version}}' github.com/xtls/xray-core)
-        note=
-        [ "$BUILT_XRAY_SHA" = "$XRAY_SHA" ] || note="AndroidLibXrayLite does not build with the latest
-        Xray-core $(commit_link XTLS/Xray-core "$XRAY_SHA") yet, so it uses the Xray-core from its go.mod."
+        case $XRAY_SOURCE in
+          latest) note= ;;
+          patched) note="AndroidLibXrayLite is [patched](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_SHA/$PATCH)
+        to build with the latest Xray-core." ;;
+          go.mod) note="AndroidLibXrayLite does not build with the latest
+        Xray-core $(commit_link XTLS/Xray-core "$XRAY_SHA") yet, so it uses the Xray-core from its go.mod." ;;
+        esac
 
         mkdir -p "$RUNNER_TEMP/release"
         tee "$RUNNER_TEMP/release/README.md" >> "$GITHUB_STEP_SUMMARY" <<EOF

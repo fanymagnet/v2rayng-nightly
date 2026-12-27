@@ -1,0 +1,26 @@
+name: Test
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Lint and test scripts
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+    - name: Check out scripts
+      uses: actions/checkout@v7
+
+    - name: Lint workflows
+      uses: docker://rhysd/actionlint:1.7.12
+
+    - name: Lint scripts
+      run: shellcheck scripts/*.sh
+
+    - name: Test scripts
+      run: npx --yes bats@1 tests

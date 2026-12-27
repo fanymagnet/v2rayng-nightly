@@ -2,24 +2,37 @@ name: Build latest v2rayNG
 
 on:
   schedule:
-  - cron: '0 * * * *'
+  - cron: '17 * * * *'
   workflow_dispatch:
     inputs:
       force:
         description: Build even if nothing changed since the latest release
         type: boolean
         default: false
+      publish:
+        description: Publish a release, otherwise only build and sign
+        type: boolean
+        default: true
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: build
+
+defaults:
+  run:
+    shell: bash # Unlike the default shell, sets pipefail.
 
 env:
   ABIS: armeabi-v7a arm64-v8a
+  ANDROID_API: 24
 
 jobs:
   resolve:
     name: Resolve latest sources
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     outputs:
       v2rayng_sha: ${{ steps.resolve.outputs.v2rayng_sha }}
       libxray_sha: ${{ steps.resolve.outputs.libxray_sha }}
@@ -28,6 +41,9 @@ jobs:
       fingerprint: ${{ steps.resolve.outputs.fingerprint }}
       up_to_date: ${{ steps.compare.outputs.up_to_date }}
     steps:
+    - name: Check out scripts
+      uses: actions/checkout@v7
+
     - name: Resolve latest commits
       id: resolve
       run: |
@@ -43,37 +59,35 @@ jobs:
         libxray_sha=$libxray_sha
         hevtun_sha=$hevtun_sha
         xray_sha=$xray_sha
-        fingerprint=v2rayNG@$v2rayng_sha AndroidLibXrayLite@$libxray_sha hev-socks5-tunnel@$hevtun_sha Xray-core@$xray_sha
+        fingerprint=nightly@$GITHUB_SHA v2rayNG@$v2rayng_sha AndroidLibXrayLite@$libxray_sha hev-socks5-tunnel@$hevtun_sha Xray-core@$xray_sha
         EOF
 
     - name: Compare with latest release
       id: compare
       env:
         GH_TOKEN: ${{ github.token }}
-        FORCE: ${{ inputs.force }}
         FINGERPRINT: ${{ steps.resolve.outputs.fingerprint }}
       run: |
-        released=$(gh release view --repo "$GITHUB_REPOSITORY" --json body --jq .body 2>/dev/null \
-          | grep -oP '<!-- fingerprint: \K.*(?= -->)' || true)
-
-        if [ "$FORCE" != true ] && [ "$released" = "$FINGERPRINT" ]; then
-          echo "up_to_date=true" >> "$GITHUB_OUTPUT"
-          echo "Nothing changed since the latest release, build skipped." >> "$GITHUB_STEP_SUMMARY"
-        else
-          echo "up_to_date=false" >> "$GITHUB_OUTPUT"
-        fi
+        up_to_date=$(scripts/up-to-date.sh)
+        echo "up_to_date=$up_to_date" >> "$GITHUB_OUTPUT"
+        [ "$up_to_date" = false ] || echo "Nothing changed since the latest release." >> "$GITHUB_STEP_SUMMARY"
 
   build:
     name: Build APK
     needs: resolve
-    if: needs.resolve.outputs.up_to_date != 'true'
+    if: inputs.force || needs.resolve.outputs.up_to_date != 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 30
+    outputs:
+      version: ${{ steps.version.outputs.version }}
     env:
       V2RAYNG_SHA: ${{ needs.resolve.outputs.v2rayng_sha }}
       LIBXRAY_SHA: ${{ needs.resolve.outputs.libxray_sha }}
       HEVTUN_SHA: ${{ needs.resolve.outputs.hevtun_sha }}
       XRAY_SHA: ${{ needs.resolve.outputs.xray_sha }}
       FINGERPRINT: ${{ needs.resolve.outputs.fingerprint }}
+      # By default the Gradle cache is saved once per commit of this repository, not of v2rayNG.
+      GRADLE_BUILD_ACTION_CACHE_KEY_JOB_EXECUTION: ${{ needs.resolve.outputs.v2rayng_sha }}
     steps:
     - name: Check out v2rayNG
       uses: actions/checkout@v7
@@ -81,6 +95,13 @@ jobs:
         repository: 2dust/v2rayNG
         ref: ${{ env.V2RAYNG_SHA }}
         submodules: recursive
+        persist-credentials: false
+
+    - name: Check out scripts
+      uses: actions/checkout@v7
+      with:
+        path: nightly
+        persist-credentials: false
 
     - name: Check out latest submodules
       run: |
@@ -94,6 +115,7 @@ jobs:
         checkout_commit hev-socks5-tunnel "$HEVTUN_SHA"
 
     # The runner image has the Android SDK with licenses accepted; Gradle fetches missing packages.
+    # The NDK and Java versions come from build.yml of v2rayNG, not of this repository.
     - name: Set up Android NDK
       run: |
         version=$(yq -e .jobs.build.env.NDK_VERSION .github/workflows/build.yml)
@@ -106,18 +128,24 @@ jobs:
         EOF
 
     - name: Set up Go
+      id: go
       uses: actions/setup-go@v6
       with:
         go-version: stable
         cache: false
 
+    # setup-go sets it to local: Xray-core requiring a newer Go would look incompatible.
+    - name: Let Go download a newer toolchain
+      run: echo "GOTOOLCHAIN=auto" >> "$GITHUB_ENV"
+
     - name: Restore Go cache
+      id: go_cache
       uses: actions/cache/restore@v6
       with:
         path: &go-cache-path |
           ~/go/pkg/mod
           ~/.cache/go-build
-        key: &go-cache-key go-${{ runner.os }}-${{ github.run_id }}
+        key: go-${{ runner.os }}-${{ steps.go.outputs.go-version }}-${{ env.LIBXRAY_SHA }}-${{ env.XRAY_SHA }}
         restore-keys: go-${{ runner.os }}-
 
     - name: Read Java version
@@ -128,7 +156,7 @@ jobs:
         echo "version=$version" >> "$GITHUB_OUTPUT"
 
     - name: Set up Java
-      uses: actions/setup-java@v6.0.1
+      uses: actions/setup-java@v6
       with:
         distribution: temurin
         java-version: ${{ steps.java.outputs.version }}
@@ -136,57 +164,36 @@ jobs:
     - name: Set up Gradle
       uses: gradle/actions/setup-gradle@v6
 
-    # Hashed here: building rewrites ABIS in compile-hevtun.sh.
-    - name: Compute hev-socks5-tunnel cache key
-      id: hevtun
-      run: |
-        script_hash=$(sha256sum compile-hevtun.sh | cut -c1-16)
-        echo "cache_key=hevtun-$HEVTUN_SHA-ndk$NDK_VERSION-${ABIS// /-}-$script_hash" >> "$GITHUB_OUTPUT"
-
     - name: Restore hev-socks5-tunnel cache
       id: hevtun_cache
       uses: actions/cache/restore@v6
       with:
         path: &hevtun-cache-path V2rayNG/app/libs
-        key: &hevtun-cache-key ${{ steps.hevtun.outputs.cache_key }}
+        key: hevtun-${{ env.HEVTUN_SHA }}-ndk${{ env.NDK_VERSION }}-${{ env.ABIS }}-${{ hashFiles('compile-hevtun.sh') }}
 
     - name: Build hev-socks5-tunnel
       if: steps.hevtun_cache.outputs.cache-hit != 'true'
       run: |
         sed -i "s/^ABIS=.*/ABIS=\"$ABIS\"/" compile-hevtun.sh
+        grep -qF "ABIS=\"$ABIS\"" compile-hevtun.sh
         MAKEFLAGS="-j$(nproc)" bash compile-hevtun.sh
-        cp -r libs/. V2rayNG/app/libs/
+        cp -R libs/. V2rayNG/app/libs/
 
     - name: Save hev-socks5-tunnel cache
       if: steps.hevtun_cache.outputs.cache-hit != 'true'
       uses: actions/cache/save@v6
       with:
         path: *hevtun-cache-path
-        key: *hevtun-cache-key
+        key: ${{ steps.hevtun_cache.outputs.cache-primary-key }}
 
-    # AndroidLibXrayLite lags behind breaking Xray-core changes: until it catches up,
-    # it is built with the Xray-core from its go.mod rather than not built at all.
     - name: Pick Xray-core version
       id: xray
       working-directory: AndroidLibXrayLite
       env:
         GH_TOKEN: ${{ github.token }}
       run: |
-        # golang.org/x/mobile/asset needs cgo: the check builds with the NDK compiler.
-        cc=$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android24-clang
-        if go get "github.com/xtls/xray-core@$XRAY_SHA" && go mod tidy \
-          && CC=$cc CGO_ENABLED=1 GOOS=android GOARCH=arm64 go build ./; then
-          echo "sha=$XRAY_SHA" >> "$GITHUB_OUTPUT"
-          exit
-        fi
-
-        git checkout go.mod go.sum
-        version=$(go list -m -f '{{.Version}}' github.com/xtls/xray-core)
-        [[ $version =~ [0-9]{14}-([0-9a-f]{12})$ ]] && ref=${BASH_REMATCH[1]} || ref=$version
-        sha=$(gh api "repos/XTLS/Xray-core/commits/$ref" --jq .sha)
+        sha=$("$GITHUB_WORKSPACE/nightly/scripts/pick-xray-core.sh")
         echo "sha=$sha" >> "$GITHUB_OUTPUT"
-        echo "::warning::AndroidLibXrayLite does not build with Xray-core ${XRAY_SHA::7}," \
-          "using $version from its go.mod"
 
     - name: Stamp commits into core version
       working-directory: AndroidLibXrayLite
@@ -196,41 +203,39 @@ jobs:
         format='"Lib v%d, Xray-core v%s"'
         stamped="\"Lib v%d-${LIBXRAY_SHA::7}, Xray-core v%s-${BUILT_XRAY_SHA::7}\""
         sed -i "s/$format/$stamped/" libv2ray_main.go
-        grep -qF "$stamped" libv2ray_main.go
+        grep -qF "$stamped" libv2ray_main.go || echo "::warning::Core version format changed, commits not stamped"
 
     - name: Build libv2ray
       working-directory: AndroidLibXrayLite
       run: |
-        go get golang.org/x/mobile@latest
-        go mod tidy
-        go install golang.org/x/mobile/cmd/gomobile@latest
+        # The version from go.mod, the one Xray-core was checked with.
+        # No gomobile init: it would replace gobind with the latest one.
+        mobile=$(go list -m -f '{{.Version}}' golang.org/x/mobile)
+        go install "golang.org/x/mobile/cmd/gomobile@$mobile" "golang.org/x/mobile/cmd/gobind@$mobile"
 
         mkdir -p assets data
         bash gen_assets.sh download
         cp -v data/*.dat assets/
 
-        declare -A go_arch=([armeabi-v7a]=arm [arm64-v8a]=arm64 [x86]=386 [x86_64]=amd64)
+        declare -A go_arch=([armeabi-v7a]=arm [arm64-v8a]=arm64)
         targets=$(for abi in $ABIS; do echo "android/${go_arch[$abi]}"; done | paste -sd,)
 
-        gomobile init
-        gomobile bind -target="$targets" -androidapi 24 -trimpath \
+        gomobile bind -target="$targets" -androidapi "$ANDROID_API" -trimpath \
           -ldflags='-s -w -buildid= -checklinkname=0' ./
         cp -v libv2ray.aar ../V2rayNG/app/libs/
 
     - name: Save Go cache
+      if: steps.go_cache.outputs.cache-hit != 'true'
       uses: actions/cache/save@v6
       with:
         path: *go-cache-path
-        key: *go-cache-key
+        key: ${{ steps.go_cache.outputs.cache-primary-key }}
 
     - name: Set version name
-      working-directory: V2rayNG
+      id: version
       run: |
-        base=$(grep -m1 -oP '^\s*versionName = "\K[^"]+' app/build.gradle.kts)
-        # Only numbers and dots: the update check in the app fails on anything else.
-        version="$base.$GITHUB_RUN_NUMBER"
-        sed -i "s/versionName = \"$base\"/versionName = \"$version\"/" app/build.gradle.kts
-        echo "VERSION=$version" >> "$GITHUB_ENV"
+        version=$(nightly/scripts/set-version.sh V2rayNG/app/build.gradle.kts)
+        echo "version=$version" >> "$GITHUB_OUTPUT"
 
     - name: Point update check to this repository
       working-directory: V2rayNG
@@ -240,69 +245,72 @@ jobs:
         sed -i "s|APP_API_URL = \".*\"|APP_API_URL = \"$url\"|" "$config"
         grep -qF "APP_API_URL = \"$url\"" "$config"
 
+    # Not signed here: this job runs code of other repositories, the key is only in the publish job.
     - name: Build APK
       working-directory: V2rayNG
-      env:
-        KEYSTORE_BASE64: ${{ secrets.APP_KEYSTORE_BASE64 }}
-        KEYSTORE_PASSWORD: ${{ secrets.APP_KEYSTORE_PASSWORD }}
-        KEY_ALIAS: ${{ secrets.APP_KEYSTORE_ALIAS }}
-        KEY_PASSWORD: ${{ secrets.APP_KEY_PASSWORD }}
       run: |
-        keystore="$RUNNER_TEMP/keystore.jks"
-        base64 -d <<< "$KEYSTORE_BASE64" > "$keystore"
-
         ./gradlew assemblePlaystoreRelease \
           --build-cache \
           --exclude-task :app:lintVitalPlaystoreRelease \
           -PABI_FILTERS="${ABIS// /;}" \
-          -PNDK_VERSION="$NDK_VERSION" \
-          -Pandroid.injected.signing.store.file="$keystore" \
-          -Pandroid.injected.signing.store.password="$KEYSTORE_PASSWORD" \
-          -Pandroid.injected.signing.key.alias="$KEY_ALIAS" \
-          -Pandroid.injected.signing.key.password="$KEY_PASSWORD"
+          -PNDK_VERSION="$NDK_VERSION"
 
-    - name: Write release notes
+    - name: Collect release files
       env:
         BUILT_XRAY_SHA: ${{ steps.xray.outputs.sha }}
       run: |
-        commit_link() { echo "[\`${2::7}\`](https://github.com/$1/commit/$2)"; }
-        xray_version=$(go -C AndroidLibXrayLite list -m -f '{{.Version}}' github.com/xtls/xray-core)
-        note=
-        [ "$BUILT_XRAY_SHA" = "$XRAY_SHA" ] || note="AndroidLibXrayLite does not build with the latest
-        Xray-core $(commit_link XTLS/Xray-core "$XRAY_SHA") yet, so it uses the Xray-core from its go.mod."
+        mkdir release
+        cp V2rayNG/app/build/outputs/apk/playstore/release/*.apk release/
+        nightly/scripts/release-notes.sh | tee release/README.md >> "$GITHUB_STEP_SUMMARY"
 
-        mkdir -p "$RUNNER_TEMP/release"
-        tee "$RUNNER_TEMP/release/README.md" >> "$GITHUB_STEP_SUMMARY" <<EOF
-        # v2rayNG $VERSION
+    - name: Upload release files
+      uses: actions/upload-artifact@v7
+      with:
+        name: release
+        path: release
+        if-no-files-found: error
+        retention-days: 7
 
-        | Component | Version |
-        |---|---|
-        | v2rayNG | $(commit_link 2dust/v2rayNG "$V2RAYNG_SHA") |
-        | AndroidLibXrayLite | $(commit_link 2dust/AndroidLibXrayLite "$LIBXRAY_SHA") |
-        | hev-socks5-tunnel | $(commit_link heiher/hev-socks5-tunnel "$HEVTUN_SHA") |
-        | Xray-core | $(commit_link XTLS/Xray-core "$BUILT_XRAY_SHA") \`$xray_version\` |
-        | Go | \`$(go env GOVERSION)\` |
-        | NDK | \`$NDK_VERSION\` |
+  publish:
+    name: Sign and publish
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.build.outputs.version }}
+      # Without inputs, on schedule, publish is null.
+      PUBLISH: ${{ github.event_name == 'schedule' || inputs.publish }}
+    steps:
+    - name: Check out scripts
+      uses: actions/checkout@v7
 
-        $note
+    - name: Download release files
+      uses: actions/download-artifact@v8
+      with:
+        name: release
+        path: release
 
-        <!-- fingerprint: $FINGERPRINT -->
-        EOF
-
-    - name: Publish release
+    - name: Check and sign APKs
       env:
-        GH_TOKEN: ${{ github.token }}
-      run: |
-        gh release create "$VERSION" --repo "$GITHUB_REPOSITORY" --title "v2rayNG $VERSION" --latest \
-          --notes-file "$RUNNER_TEMP/release/README.md" \
-          V2rayNG/app/build/outputs/apk/playstore/release/*.apk
+        KEYSTORE_BASE64: ${{ secrets.APP_KEYSTORE_BASE64 }}
+        KEYSTORE_PASSWORD: ${{ secrets.APP_KEYSTORE_PASSWORD }}
+        KEY_ALIAS: ${{ vars.APP_KEYSTORE_ALIAS }}
+        KEY_PASSWORD: ${{ secrets.APP_KEY_PASSWORD }}
+      run: scripts/sign-apks.sh release
 
     # A push counts as repository activity and keeps the schedule from being disabled after 60 days.
+    # Before the release: a rerun can repeat the push, but not create the same release again.
     - name: Push release branch
-      working-directory: ${{ runner.temp }}/release
+      if: env.PUBLISH == 'true'
       env:
         GH_TOKEN: ${{ github.token }}
       run: |
+        mkdir "$RUNNER_TEMP/branch"
+        cp release/README.md "$RUNNER_TEMP/branch/"
+        cd "$RUNNER_TEMP/branch"
+
         gh auth setup-git
         git init -q
         git add README.md
@@ -310,3 +318,11 @@ jobs:
           -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
           commit -qm "v2rayNG $VERSION"
         git push -qf "https://github.com/$GITHUB_REPOSITORY" HEAD:release
+
+    - name: Publish release
+      if: env.PUBLISH == 'true'
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        gh release create "$VERSION" --title "v2rayNG $VERSION" --latest \
+          --notes-file release/README.md release/*.apk

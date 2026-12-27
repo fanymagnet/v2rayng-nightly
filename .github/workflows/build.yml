@@ -227,9 +227,18 @@ jobs:
       working-directory: V2rayNG
       run: |
         base=$(grep -m1 -oP '^\s*versionName = "\K[^"]+' app/build.gradle.kts)
-        version="$base-$GITHUB_RUN_NUMBER.${V2RAYNG_SHA::7}"
+        # Only numbers and dots: the update check in the app fails on anything else.
+        version="$base.$GITHUB_RUN_NUMBER"
         sed -i "s/versionName = \"$base\"/versionName = \"$version\"/" app/build.gradle.kts
         echo "VERSION=$version" >> "$GITHUB_ENV"
+
+    - name: Point update check to this repository
+      working-directory: V2rayNG
+      run: |
+        config=app/src/main/java/com/v2ray/ang/AppConfig.kt
+        url=https://api.github.com/repos/$GITHUB_REPOSITORY/releases
+        sed -i "s|APP_API_URL = \".*\"|APP_API_URL = \"$url\"|" "$config"
+        grep -qF "APP_API_URL = \"$url\"" "$config"
 
     - name: Build APK
       working-directory: V2rayNG
